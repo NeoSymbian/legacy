@@ -23,9 +23,13 @@ slint::include_modules!();
 
 e32::main!(main);
 
-/// Reads again while the list is empty after a show (the bridge registers its apps a few seconds after it starts,
-/// once AppArc's scan is done): once a second, at most this many times, so a phone left on this screen stops asking.
-const RETRIES: u32 = 15;
+/// While shown, the list is read again every `POLL`: the bridge registers its apps a few seconds after it starts (once
+/// AppArc's scan is done), and again when an install or uninstall changes AppArc's list (store ST6/ST7), so a change
+/// shows without leaving. At most `POLLS` reads after the last show or change, so a phone left on this screen stops
+/// asking.
+// shortcut: polls INFO_APPS (the shell sends info changes to Settings only); a change event for Classic would replace it
+const POLL: Duration = Duration::from_secs(2);
+const POLLS: u32 = 150;
 
 fn main() -> i32 {
     match run() {
@@ -60,7 +64,7 @@ fn run() -> Result<(), i32> {
         ..Page::default()
     })?;
     let icons: Icons = Rc::default();
-    // the retry: running only while shown and the list is still empty, `left` tries at most
+    // the poll: running only while shown, `left` reads at most
     let left = Rc::new(Cell::new(0u32));
     let timer = Rc::new(slint::Timer::default());
     let (a, w, i, l, t) = (
@@ -70,23 +74,22 @@ fn run() -> Result<(), i32> {
         left.clone(),
         timer.clone(),
     );
-    timer.start(
-        slint::TimerMode::Repeated,
-        Duration::from_secs(1),
-        move || {
-            let Some(ui) = w.upgrade() else { return };
-            l.set(l.get().saturating_sub(1));
-            if refresh(&a, &ui, &i) > 0 || l.get() == 0 {
-                t.stop();
-            }
-        },
-    );
+    timer.start(slint::TimerMode::Repeated, POLL, move || {
+        let Some(ui) = w.upgrade() else { return };
+        l.set(if refresh(&a, &ui, &i) {
+            POLLS
+        } else {
+            l.get().saturating_sub(1)
+        });
+        if l.get() == 0 {
+            t.stop();
+        }
+    });
     timer.stop();
     let show = |app: &App, ui: &ClassicApp| {
-        if refresh(app, ui, &icons) == 0 {
-            left.set(RETRIES);
-            timer.restart();
-        }
+        refresh(app, ui, &icons);
+        left.set(POLLS);
+        timer.restart();
     };
     show(&app, &ui);
     app.draw()?;
@@ -104,9 +107,9 @@ fn run() -> Result<(), i32> {
     })
 }
 
-/// The bridge's apps into the grid, replaced only when they changed (a new model drops a tile's press); how many
-/// there are.
-fn refresh(app: &App, ui: &ClassicApp, icons: &Icons) -> usize {
+/// The bridge's apps into the grid, replaced only when they changed (a new model drops a tile's press); whether they
+/// changed.
+fn refresh(app: &App, ui: &ClassicApp, icons: &Icons) -> bool {
     let c = ui.global::<Classic>();
     let list = app
         .settings_info(proto::INFO_APPS)
@@ -138,7 +141,7 @@ fn refresh(app: &App, ui: &ClassicApp, icons: &Icons) -> usize {
         dprintln!("classic: {} apps", rows.len());
         c.set_apps(ModelRc::new(VecModel::from(rows)));
     }
-    list.apps.len()
+    !same
 }
 
 /// App `id`'s launcher icon, read from the shell once (`ENTRY_THUMB`); `None` for the generic icon (none sent, or the
