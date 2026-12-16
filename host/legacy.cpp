@@ -837,8 +837,8 @@ TInt Run()
 			{
 			User::WaitForRequest(changed);		// takes its signal
 			RDebug::Printf("legacy: apparc's list changed (%d)", changed.Int());
-			if (changed.Int() != KErrNone)
-				watching = EFalse;		// the apparc server went away: keep the list we have
+			if (changed.Int() < KErrNone)
+				watching = EFalse;		// the apparc server went away: keep the list we have (> 0: why it changed)
 			else
 				{
 				// shortcut: a running app that was uninstalled keeps running until it exits; its tile goes at once
