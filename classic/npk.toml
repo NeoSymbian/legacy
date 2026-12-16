@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# NeoStore system packages (docs apps/store-system-apps.md, NS18): one table per exes.txt npk= key. build's
+# tools/npk_stamp.py adds code (HEAD's commit time) and the build number (commit count) for rust/npk.toml.
+
+[classic]
+version = "0.1"
+name = "Classic apps"
+caption = "Old Symbian apps and games"
+group = "Apps"
