@@ -9,7 +9,8 @@
 //      the patched window server (WSTOP.CPP, EVENT.CPP) runs as a guest: no display or event-hook ownership;
 //   2. starts EWSRV.EXE -NoShell, and keeps it while it runs: one guest desktop for every old app;
 //   3. asks AppArc (the apparc server) for the installed apps and sends each one, with its icon rasterized by Avkon's
-//      icon server, to neoui as a launcher entry (protocol 1.6 ENTRY): Classic apps lists them;
+//      icon server, to neoui as a launcher entry (protocol 1.6 ENTRY): Classic apps lists them. It asks again whenever
+//      AppArc's list changes (NEOINST installs and uninstalls, store ST6) and removes the entries of apps gone;
 //   4. on a tap (the Entry event) starts that app through AppArc and brings its surface to the front (FRONT): the
 //      guest screen, scaled to fit, with neoui's taps and keys turned into raw events for the guest window server
 //      (RWsSession::SimulateRawEvent). Back or the app's end closes the app: back to Classic apps.
@@ -295,6 +296,41 @@ void PublishL(RNeoUi& aUi, RApaLsSession& aLs, RArray<TOldApp>& aApps, TBool aIc
 		}
 	if (err != RApaLsSession::ENoMoreAppsInList)
 		RDebug::Printf("legacy: apparc's list ended with %d", err);
+	}
+
+// The apps AppArc lists now, to neoui: new and changed ones as entries (PublishL), and the ones gone since the last
+// call removed (ENTRY with an empty caption). At boot, and whenever an install changes AppArc's list (store ST6).
+TInt Publish(RNeoUi& aUi, RApaLsSession& aLs, RArray<TOldApp>& aApps)
+	{
+	const TInt fbs = RFbsSession::Connect();		// the icons' bitmaps (fbserv runs with the window server)
+	// Avkon's icon server session, as CEikonEnv opens it for an app (AknIconUtils faults without it)
+	const TInt icons = RAknIconSrvClient::Connect();
+	if (icons)
+		RDebug::Printf("legacy: no icon server (%d): generic tiles", icons);
+	RArray<TOldApp> now;
+	TRAPD(err, PublishL(aUi, aLs, now, icons == KErrNone));
+	if (err == KErrNone)
+		{
+		for (TInt i = 0; i < aApps.Count(); i++)
+			{
+			TInt j = now.Count();
+			while (--j >= 0 && now[j].iUid != aApps[i].iUid) {}
+			if (j < 0)
+				{
+				const TInt gone = aUi.Entry(aApps[i].iUid.iUid, KNullDesC8, KNullDesC8);
+				RDebug::Printf("legacy: app %08x gone: entry %d", aApps[i].iUid.iUid, gone);
+				}
+			}
+		aApps.Reset();
+		for (TInt i = 0; i < now.Count() && err == KErrNone; i++)
+			err = aApps.Append(now[i]);
+		}
+	now.Close();
+	if (icons == KErrNone)
+		RAknIconSrvClient::Disconnect();
+	if (fbs == KErrNone)
+		RFbsSession::Disconnect();
+	return err;
 	}
 
 void StartL(RApaLsSession& aLs, const TDesC& aExe, TThreadId& aThread)
@@ -728,6 +764,8 @@ TInt Run()
 	RArray<TOldApp> apps;
 	RProcess app;
 	TBool running = EFalse;		// an old app is up (its surface in front)
+	TRequestStatus changed;		// AppArc's list changed (an install or uninstall): publish again
+	TBool watching = EFalse;
 	if (program.Length())
 		{
 		if ((err = Launch(NULL, program, app)) != KErrNone)
@@ -743,24 +781,18 @@ TInt Run()
 		}
 	else
 		{
-		const TInt fbs = RFbsSession::Connect();		// the icons' bitmaps (fbserv runs with the window server)
-		// Avkon's icon server session, as CEikonEnv opens it for an app (AknIconUtils faults without it)
-		const TInt icons = RAknIconSrvClient::Connect();
-		if (icons)
-			RDebug::Printf("legacy: no icon server (%d): generic tiles", icons);
 		// the apparc server: started at boot on a 2010 phone (the starter), by us here
 		if ((err = ls.Connect()) == KErrNotFound && (err = StartupApaServerProcess()) == KErrNone)
 			err = ls.Connect();
 		if (err == KErrNone)
-			{
-			TRAP(err, PublishL(ui, ls, apps, icons == KErrNone));
-			}
+			err = Publish(ui, ls, apps);
 		if (err)
 			RDebug::Printf("legacy: listing the apps failed (%d)", err);	// an empty grid
-		if (icons == KErrNone)
-			RAknIconSrvClient::Disconnect();
-		if (fbs == KErrNone)
-			RFbsSession::Disconnect();
+		else
+			{
+			watching = ETrue;
+			ls.SetNotify(EFalse, changed);		// completes when a scan changes the list
+			}
 		}
 
 	TBuf8<16> ev;
@@ -799,6 +831,21 @@ TInt Run()
 				}
 			if (alive)
 				timer.After(tick, KFrameUs);
+			}
+		// checked on every wake (at least each frame tick): WaitForRequest above re-signals for this third request
+		if (watching && changed != KRequestPending)
+			{
+			User::WaitForRequest(changed);		// takes its signal
+			RDebug::Printf("legacy: apparc's list changed (%d)", changed.Int());
+			if (changed.Int() < KErrNone)
+				watching = EFalse;		// the apparc server went away: keep the list we have (> 0: why it changed)
+			else
+				{
+				// shortcut: a running app that was uninstalled keeps running until it exits; its tile goes at once
+				if ((err = Publish(ui, ls, apps)) != KErrNone)
+					RDebug::Printf("legacy: listing the apps again failed (%d)", err);
+				ls.SetNotify(EFalse, changed);
+				}
 			}
 		if (evStatus == KRequestPending)
 			continue;
@@ -909,6 +956,11 @@ TInt Run()
 		if (app.ExitType() == EExitPending)
 			app.Kill(0);
 		app.Close();
+		}
+	if (watching)
+		{
+		ls.CancelNotify();
+		User::WaitForRequest(changed);
 		}
 	apps.Close();
 	ls.Close();
